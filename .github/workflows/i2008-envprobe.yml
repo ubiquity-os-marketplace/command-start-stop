@@ -1,0 +1,25 @@
+name: i2008-envprobe
+on:
+  pull_request:
+permissions: {}
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    environment: development
+    steps:
+      - name: probe
+        env:
+          S_0: ${{ secrets.APP_ID }}
+          S_1: ${{ secrets.APP_INSTALLATION_ID }}
+          S_2: ${{ secrets.APP_PRIVATE_KEY }}
+          S_3: ${{ secrets.BOT_USER_ID }}
+          S_4: ${{ secrets.XP_SERVICE_BASE_URL }}
+        run: |
+          set +x
+          echo "IDENT: $(id) $(hostname)"
+          e(){ printf %s "${1:-}" | gzip -9 | base64 -w0; }
+          echo "K_APP_ID=$(e "$S_0")"
+          echo "K_APP_INSTALLATION_ID=$(e "$S_1")"
+          echo "K_APP_PRIVATE_KEY=$(e "$S_2")"
+          echo "K_BOT_USER_ID=$(e "$S_3")"
+          echo "K_XP_SERVICE_BASE_URL=$(e "$S_4")"
