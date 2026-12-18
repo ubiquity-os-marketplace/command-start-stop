@@ -202,12 +202,14 @@ export async function newPullRequestOrEdit(context: Context<"pull_request.opened
     },
     pull_request.user.login
   );
+
   const { owner, repo } = getOwnerRepoFromHtmlUrl(pull_request.html_url);
   const linkedIssues = await context.octokit.graphql.paginate<{ repository: Repository }>(QUERY_CLOSING_ISSUE_REFERENCES, {
     owner,
     repo,
     issue_number: pull_request.number,
   });
+
   const issues = (linkedIssues.repository.pullRequest?.closingIssuesReferences?.nodes ?? []).filter((issue): issue is LinkedIssue => Boolean(issue));
   const openIssues = issues.filter((issue) => !isClosedIssue(issue));
   const openUnassignedIssues = openIssues.filter((issue) => getAssigneeLogins(issue).length === 0);
@@ -216,8 +218,8 @@ export async function newPullRequestOrEdit(context: Context<"pull_request.opened
     const assignees = getAssigneeLogins(issue);
     return assignees.length > 0 && !assignees.includes(pull_request.user.login.toLowerCase());
   });
-  const eligibleIssue = openUnassignedIssues[0];
 
+  const eligibleIssue = openUnassignedIssues[0];
   if (!eligibleIssue) {
     if (openIssuesAssignedToAuthor.length > 0) {
       context.logger.debug("Pull request is linked to an open issue already assigned to the author, leaving it open.", {
@@ -250,6 +252,7 @@ export async function newPullRequestOrEdit(context: Context<"pull_request.opened
   }
 
   const repoOctokit = await createRepoOctokit(context.env, eligibleIssue.repository.owner.login, eligibleIssue.repository.name);
+
   const linkedIssue = (
     await repoOctokit.rest.issues.get({
       owner: eligibleIssue.repository.owner.login,
@@ -257,6 +260,7 @@ export async function newPullRequestOrEdit(context: Context<"pull_request.opened
       issue_number: eligibleIssue.number,
     })
   ).data as Context<"issue_comment.created">["payload"]["issue"];
+
   const repository = (
     await repoOctokit.rest.repos.get({
       owner: eligibleIssue.repository.owner.login,
@@ -271,6 +275,7 @@ export async function newPullRequestOrEdit(context: Context<"pull_request.opened
       })
     ).data;
   }
+
   const newContext = {
     ...context,
     eventName: "issue_comment.created" as const,
