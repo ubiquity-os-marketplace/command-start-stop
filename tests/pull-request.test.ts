@@ -137,6 +137,9 @@ async function createPullRequestEventContext(issue: Issue, sender: PayloadSender
   } as unknown as Context<"pull_request.edited">["payload"]["pull_request"];
   context.commentHandler = {
     postComment: jest.fn(async () => null),
+    createCommentBody: jest.fn((context: unknown, body: { logMessage?: { diff?: string } } | string) =>
+      typeof body === "string" ? body : body.logMessage?.diff ?? ""
+    ),
   } as unknown as Context["commentHandler"];
   return context;
 }
@@ -168,10 +171,14 @@ function setPullRequestOctokit(
     nodes = null,
     commentMock = jest.fn(),
     updateMock = jest.fn(),
+    listCommentsMock = jest.fn(() => Promise.resolve({ data: [] })),
+    updateCommentMock = jest.fn(() => Promise.resolve({ data: {} })),
   }: {
     nodes?: unknown[] | null;
     commentMock?: ReturnType<typeof jest.fn>;
     updateMock?: ReturnType<typeof jest.fn>;
+    listCommentsMock?: ReturnType<typeof jest.fn>;
+    updateCommentMock?: ReturnType<typeof jest.fn>;
   } = {}
 ) {
   context.octokit = {
@@ -181,6 +188,8 @@ function setPullRequestOctokit(
       },
       issues: {
         createComment: commentMock,
+        listComments: listCommentsMock,
+        updateComment: updateCommentMock,
       },
     },
     graphql: {
@@ -196,7 +205,39 @@ function setPullRequestOctokit(
     },
   } as unknown as Context<"pull_request.edited">["octokit"];
 
-  return { commentMock, updateMock };
+  return { commentMock, updateMock, listCommentsMock, updateCommentMock };
+}
+
+const OTHER_USER = "someone-else";
+const SNAPSHOT_TIME = "2026-12-18T00:00:00Z";
+const RECEIPT_MARKER = "command-start-stop:pr-ownership-receipt:v1";
+
+function receiptComment(updatedAt: string, login = "ubiquity-os[bot]", id = 42) {
+  const receipt = {
+    event: "pull_request.opened",
+    action: "opened",
+    pullRequest: 1,
+    headRef: "feature",
+    headSha: "abc123",
+    baseRef: "development",
+    baseSha: "def456",
+    author: userLogin,
+    decision: "leave-open",
+    reason: "assigned-author",
+    linkedIssues: [1],
+    updatedAt,
+  };
+  return { id, body: `receipt\n\n<!-- ${RECEIPT_MARKER} ${JSON.stringify(receipt)} -->`, user: { login } };
+}
+
+function enrichPullRequest(context: Context<"pull_request.opened">, updatedAt: string) {
+  Object.assign(context.payload.pull_request, {
+    action: undefined,
+    updated_at: updatedAt,
+    head: { ref: "feature", sha: "abc1234567890" },
+    base: { ref: "development", sha: "def4567890ab" },
+  });
+  (context.payload as { action?: string }).action = "opened";
 }
 
 async function mockRepoOctokitModules(repoOctokit: unknown, createAdaptersMock: ReturnType<typeof jest.fn> = jest.fn()) {
@@ -802,7 +843,7 @@ describe("Pull-request tests", () => {
     const repoOctokit = createLinkedIssueRepoOctokit(issue, repo);
     const context = await createPullRequestEventContext(issue, sender);
     const { commentMock, updateMock } = setPullRequestOctokit(context, {
-      nodes: [createClosingIssueNode(repo, { number: issue.number, assignees: ["someone-else"] })],
+      nodes: [createClosingIssueNode(repo, { number: issue.number, assignees: [OTHER_USER] })],
     });
     const message = ERROR_MESSAGES.PULL_REQUEST_LINKED_TO_OTHER_ASSIGNEE.replace("{{user}}", userLogin);
 
@@ -843,7 +884,9 @@ describe("Pull-request tests", () => {
       status: HttpStatusCode.NOT_MODIFIED,
     });
     expect(startTask).not.toHaveBeenCalled();
-    expect(commentMock).not.toHaveBeenCalled();
+    expect(commentMock).toHaveBeenCalledTimes(1);
+    expect(commentMock.mock.calls[0][0].body).toContain(RECEIPT_MARKER);
+    expect(commentMock.mock.calls[0][0].body).toContain("leave open (linked issue already assigned to the author)");
     expect(updateMock).not.toHaveBeenCalled();
   });
 
@@ -856,7 +899,7 @@ describe("Pull-request tests", () => {
     const { commentMock, updateMock } = setPullRequestOctokit(context, {
       nodes: [
         createClosingIssueNode(repo, { number: issue.number + 1, state: "CLOSED" }),
-        createClosingIssueNode(repo, { number: issue.number + 2, assignees: ["someone-else"] }),
+        createClosingIssueNode(repo, { number: issue.number + 2, assignees: [OTHER_USER] }),
         createClosingIssueNode(repo, { number: issue.number }),
       ],
     });
@@ -922,7 +965,126 @@ describe("Pull-request tests", () => {
     expect(result).toMatchObject({
       status: HttpStatusCode.NOT_MODIFIED,
     });
+    expect(commentMock).toHaveBeenCalledTimes(1);
+    expect(commentMock.mock.calls[0][0].body).toContain(RECEIPT_MARKER);
+    expect(commentMock.mock.calls[0][0].body).toContain("leave open (author is not a contributor)");
+    expect(updateMock).not.toHaveBeenCalled();
+  });
+
+  it("Should not add another ownership receipt for a repeated equivalent snapshot", async () => {
+    const issue = db.issue.findFirst({ where: { id: { equals: 1 } } }) as unknown as Issue;
+    const repo = db.repo.findFirst({ where: { id: { equals: 1 } } }) as unknown as Repository;
+    const sender = db.users.findFirst({ where: { id: { equals: 2 } } }) as unknown as PayloadSender;
+    const repoOctokit = createLinkedIssueRepoOctokit(issue, repo);
+    const context = await createPullRequestEventContext(issue, sender);
+    enrichPullRequest(context, SNAPSHOT_TIME);
+    const { commentMock, updateMock, updateCommentMock } = setPullRequestOctokit(context, {
+      nodes: [createClosingIssueNode(repo, { number: issue.number, assignees: [userLogin] })],
+      listCommentsMock: jest.fn(() => Promise.resolve({ data: [receiptComment(SNAPSHOT_TIME)] })),
+    });
+
+    await mockRepoOctokitModules(repoOctokit);
+    const { startStopTask } = await import("../src/plugin");
+
+    const result = await startStopTask(context);
+
+    expect(result).toMatchObject({
+      status: HttpStatusCode.NOT_MODIFIED,
+    });
     expect(commentMock).not.toHaveBeenCalled();
+    expect(updateCommentMock).not.toHaveBeenCalled();
+    expect(updateMock).not.toHaveBeenCalled();
+  });
+
+  it("Should update the ownership receipt for a newer snapshot and ignore a stale snapshot", async () => {
+    const issue = db.issue.findFirst({ where: { id: { equals: 1 } } }) as unknown as Issue;
+    const repo = db.repo.findFirst({ where: { id: { equals: 1 } } }) as unknown as Repository;
+    const sender = db.users.findFirst({ where: { id: { equals: 2 } } }) as unknown as PayloadSender;
+    const repoOctokit = createLinkedIssueRepoOctokit(issue, repo);
+    const context = await createPullRequestEventContext(issue, sender);
+    enrichPullRequest(context, SNAPSHOT_TIME);
+    const { commentMock, updateMock, updateCommentMock } = setPullRequestOctokit(context, {
+      nodes: [createClosingIssueNode(repo, { number: issue.number, assignees: [userLogin] })],
+      listCommentsMock: jest.fn(() => Promise.resolve({ data: [receiptComment("2026-12-17T00:00:00Z")] })),
+    });
+
+    await mockRepoOctokitModules(repoOctokit);
+    const { startStopTask } = await import("../src/plugin");
+
+    const result = await startStopTask(context);
+
+    expect(result).toMatchObject({
+      status: HttpStatusCode.NOT_MODIFIED,
+    });
+    expect(commentMock).not.toHaveBeenCalled();
+    expect(updateCommentMock).toHaveBeenCalledTimes(1);
+    expect(updateCommentMock).toHaveBeenCalledWith(expect.objectContaining({ comment_id: 42, body: expect.stringContaining(RECEIPT_MARKER) }));
+    expect(updateMock).not.toHaveBeenCalled();
+
+    const staleContext = await createPullRequestEventContext(issue, sender);
+    enrichPullRequest(staleContext, "2026-12-17T00:00:00Z");
+    const staleMocks = setPullRequestOctokit(staleContext, {
+      nodes: [createClosingIssueNode(repo, { number: issue.number, assignees: [userLogin] })],
+      listCommentsMock: jest.fn(() => Promise.resolve({ data: [receiptComment(SNAPSHOT_TIME)] })),
+    });
+
+    const staleResult = await startStopTask(staleContext);
+
+    expect(staleResult).toMatchObject({
+      status: HttpStatusCode.NOT_MODIFIED,
+    });
+    expect(staleMocks.commentMock).not.toHaveBeenCalled();
+    expect(staleMocks.updateCommentMock).not.toHaveBeenCalled();
+    expect(staleMocks.updateMock).not.toHaveBeenCalled();
+  });
+
+  it("Should ignore a spoofed ownership receipt marker from another author", async () => {
+    const issue = db.issue.findFirst({ where: { id: { equals: 1 } } }) as unknown as Issue;
+    const repo = db.repo.findFirst({ where: { id: { equals: 1 } } }) as unknown as Repository;
+    const sender = db.users.findFirst({ where: { id: { equals: 2 } } }) as unknown as PayloadSender;
+    const repoOctokit = createLinkedIssueRepoOctokit(issue, repo);
+    const context = await createPullRequestEventContext(issue, sender);
+    enrichPullRequest(context, SNAPSHOT_TIME);
+    const { commentMock, updateMock, updateCommentMock } = setPullRequestOctokit(context, {
+      nodes: [createClosingIssueNode(repo, { number: issue.number, assignees: [userLogin] })],
+      listCommentsMock: jest.fn(() => Promise.resolve({ data: [receiptComment(SNAPSHOT_TIME, OTHER_USER)] })),
+    });
+
+    await mockRepoOctokitModules(repoOctokit);
+    const { startStopTask } = await import("../src/plugin");
+
+    const result = await startStopTask(context);
+
+    expect(result).toMatchObject({
+      status: HttpStatusCode.NOT_MODIFIED,
+    });
+    expect(commentMock).toHaveBeenCalledTimes(1);
+    expect(commentMock.mock.calls[0][0].body).toContain(RECEIPT_MARKER);
+    expect(updateCommentMock).not.toHaveBeenCalled();
+    expect(updateMock).not.toHaveBeenCalled();
+  });
+
+  it("Should preserve the leave-open decision when emitting the ownership receipt fails", async () => {
+    const issue = db.issue.findFirst({ where: { id: { equals: 1 } } }) as unknown as Issue;
+    const repo = db.repo.findFirst({ where: { id: { equals: 1 } } }) as unknown as Repository;
+    const sender = db.users.findFirst({ where: { id: { equals: 2 } } }) as unknown as PayloadSender;
+    const repoOctokit = createLinkedIssueRepoOctokit(issue, repo);
+    const context = await createPullRequestEventContext(issue, sender);
+    enrichPullRequest(context, SNAPSHOT_TIME);
+    const { updateMock, updateCommentMock } = setPullRequestOctokit(context, {
+      nodes: [createClosingIssueNode(repo, { number: issue.number, assignees: [userLogin] })],
+      commentMock: jest.fn(() => Promise.reject(new Error("receipt failure"))),
+    });
+
+    await mockRepoOctokitModules(repoOctokit);
+    const { startStopTask } = await import("../src/plugin");
+
+    const result = await startStopTask(context);
+
+    expect(result).toMatchObject({
+      status: HttpStatusCode.NOT_MODIFIED,
+    });
+    expect(updateCommentMock).not.toHaveBeenCalled();
     expect(updateMock).not.toHaveBeenCalled();
   });
 
