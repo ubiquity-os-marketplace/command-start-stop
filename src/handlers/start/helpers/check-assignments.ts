@@ -2,6 +2,7 @@ import { Context } from "../../../types/context";
 import { getAssignmentPeriods } from "../../../utils/get-assignment-periods";
 import { getUserRoleAndTaskLimit } from "../../../utils/get-user-task-limit-and-role";
 import { getAssignedIssues, getOwnerRepoFromHtmlUrl, getPendingOpenedPullRequests } from "../../../utils/issue";
+import { getReviewerLaggedAssignedIssues } from "../../../utils/reviewer-lag";
 import { ERROR_MESSAGES } from "./error-messages";
 
 async function hasUserBeenUnassigned(context: Context, username: string): Promise<boolean> {
@@ -33,7 +34,22 @@ export async function handleTaskLimitChecks({
 
   const { limit, role } = roleAndLimit || (await getUserRoleAndTaskLimit(context, username));
 
-  const isWithinLimit = Math.abs(assignedIssues.length - openedPullRequests.length) < limit;
+  // Tasks that are 'reviewer-lagged' (the assignee is the last commenter on all unresolved review
+  // threads and has been waiting on reviewers for longer than the timeout) are exempt from the
+  // task limit. Only check when the user is at their limit to avoid unnecessary API calls.
+  let reviewerLaggedIssues: Awaited<ReturnType<typeof getReviewerLaggedAssignedIssues>> = [];
+  if (Math.abs(assignedIssues.length - openedPullRequests.length) >= limit && role !== "admin") {
+    reviewerLaggedIssues = await getReviewerLaggedAssignedIssues(context, username, assignedIssues);
+    if (reviewerLaggedIssues.length) {
+      logger.info("Bypassing task limit for reviewer-lagged tasks", {
+        username,
+        reviewerLaggedIssues: reviewerLaggedIssues.map((issue) => issue.html_url),
+      });
+    }
+  }
+
+  const activeTaskCount = Math.max(0, Math.abs(assignedIssues.length - openedPullRequests.length) - reviewerLaggedIssues.length);
+  const isWithinLimit = activeTaskCount < limit;
 
   // Check for unassignment first - this should take precedence over task limit
   if (await hasUserBeenUnassigned(context, username)) {
@@ -62,6 +78,7 @@ export async function handleTaskLimitChecks({
     isWithinLimit,
     assignedIssues,
     openedPullRequests,
+    reviewerLaggedIssues,
     role,
   };
 }
